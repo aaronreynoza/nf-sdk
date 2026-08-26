@@ -220,6 +220,58 @@ var nodes_mu sync.Mutex
 var alias_mu sync.Mutex
 var aliases map[string]string
 
+// Locked accessors for cross-goroutine node_state access. v3 mutated
+// these fields unlocked from the MQTT handler and under a mere RLock in
+// insertData — benign in the steady state, undefined behavior under
+// storm fan-in.
+func (s *node_state) getState() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state
+}
+
+func (s *node_state) setState(st int) {
+	s.mu.Lock()
+	s.state = st
+	s.mu.Unlock()
+}
+
+func (s *node_state) getLgsn() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lgsn
+}
+
+func (s *node_state) setLgsn(lgsn uint64) {
+	s.mu.Lock()
+	s.lgsn = lgsn
+	s.mu.Unlock()
+}
+
+func (s *node_state) getRecoveryID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.recovery_id
+}
+
+func (s *node_state) setRecoveryID(id string) {
+	s.mu.Lock()
+	s.recovery_id = id
+	s.mu.Unlock()
+}
+
+func (s *node_state) hdataReceived() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.epoch_hdata_received
+}
+
+func (s *node_state) setHdataReceived(v bool) {
+	s.mu.Lock()
+	s.epoch_hdata_received = v
+	s.mu.Unlock()
+}
+
 func min(x, y int) int {
 	if x < y {
 		return x
@@ -444,43 +496,44 @@ func upsertNodeMetadata(topic []string, msg *sparkplug.Payload) {
 		Str("node_id", node_id).
 		Int("metrics", len(msg.Metrics)).
 		Msg("NDATA: Upsert Node Data")
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		panic(err)
-	}
 
-	b := &pgx.Batch{}
-	sqlStatement := `
+	// BeginFunc rolls back on any error and returns the connection to
+	// the pool clean. v3 panicked on Begin failure (crashing the
+	// process from a message-handler goroutine) and attempted Commit
+	// after batch errors.
+	err := pool.BeginFunc(ctx, func(tx pgx.Tx) error {
+		b := &pgx.Batch{}
+		queued := 0
+		sqlStatement := `
 INSERT INTO node_metadata (name, group_name, node_name, metadata)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (name, group_name, node_name)
 DO
  UPDATE SET metadata = EXCLUDED.metadata;`
-	for _, metric := range msg.Metrics {
-		if metric.Name == nil || *metric.Name == "" {
-			log.Warn().Msg("Skipping node metric with empty name")
-			continue
+		for _, metric := range msg.Metrics {
+			if metric.Name == nil || *metric.Name == "" {
+				log.Warn().Msg("Skipping node metric with empty name")
+				continue
+			}
+			props_json, err := marshalProperties(metric.Properties)
+			if err != nil {
+				log.Warn().Err(err).Msg("Error encoding node data properties json")
+				continue
+			}
+			b.Queue(sqlStatement, *metric.Name, group_id, node_id, props_json)
+			queued++
 		}
-		props_json, err := marshalProperties(metric.Properties)
-		if err != nil {
-			log.Warn().Err(err).Msg("Error encoding node data properties json")
-			continue
+		batchResults := tx.SendBatch(ctx, b)
+		for i := 0; i < queued; i++ {
+			if _, err := batchResults.Exec(); err != nil {
+				batchResults.Close()
+				return err
+			}
 		}
-		b.Queue(sqlStatement, *metric.Name, group_id, node_id, props_json)
-	}
-	batchResults := tx.SendBatch(ctx, b)
-
-	var qerr error
-	var rows pgx.Rows
-	for qerr == nil {
-		rows, qerr = batchResults.Query()
-		rows.Close()
-	}
-	batchResults.Close()
-	err = tx.Commit(ctx)
+		return batchResults.Close()
+	})
 	if err != nil {
-		log.Warn().Err(err).Msg("Error committing node metadata")
-		tx.Rollback(context.Background())
+		log.Warn().Err(err).Str("node_id", node_id).Msg("Error upserting node metadata")
 	}
 }
 
@@ -520,8 +573,14 @@ func insertData(topic []string, msg *sparkplug.Payload) {
 	state := nodes[node_id]
 	nodes_mu.Unlock()
 
-	state.mu.RLock()
-	defer state.mu.RUnlock()
+	// Write lock, not RLock: this function mutates lgsn,
+	// epoch_hdata_received, and (on failure) state. v3 held only a
+	// read lock while writing — a data race under storm fan-in.
+	// Per-node DDATA is sequential in Sparkplug, so serialization
+	// here costs nothing and also serializes inserts against alias
+	// invalidation.
+	state.mu.Lock()
+	defer state.mu.Unlock()
 	ctx, cancel := dbCtx()
 	defer cancel()
 	log.Debug().
@@ -669,38 +728,32 @@ func createNodeConnection(topic []string, payload *sparkplug.Payload) {
 
 	ctx, cancel := dbCtx()
 	defer cancel()
-	tx, err := pool.Begin(ctx)
 
-	if err != nil {
-		panic(err)
-	}
-
-	_, err = tx.Exec(ctx, `
+	// BeginFunc: any error — including a failed Begin — rolls back and
+	// returns the connection clean. v3 used Begin + early returns
+	// WITHOUT Rollback: each failure leaked a pooled conn whose
+	// session sat idle-in-transaction(aborted) holding row locks
+	// forever. Those zombies were the standing deadlock partners in
+	// every rebirth storm (41 observed in one incident).
+	err := pool.BeginFunc(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
 INSERT INTO nodes (group_name, node_name, last_nbirth)
 VALUES ($1, $2, to_timestamp($3))
 ON CONFLICT (group_name, node_name)
 DO UPDATE SET last_nbirth = to_timestamp($3)
-`, group_id, node_id, *payload.Timestamp/1000)
-
-	if err != nil {
-		log.Warn().Err(err).Msg("Error inserting node")
-		return
-	}
-	_, err = tx.Exec(ctx, `
+`, group_id, node_id, *payload.Timestamp/1000); err != nil {
+			return fmt.Errorf("insert node: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
 INSERT INTO node_connections (group_name, node_name, nbirth, bdSeq)
 VALUES ($1, $2, to_timestamp($3), $4)
-`, group_id, node_id, *payload.Timestamp/1000, bdSeq)
-
+`, group_id, node_id, *payload.Timestamp/1000, bdSeq); err != nil {
+			return fmt.Errorf("insert node connection: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		log.Warn().Err(err).Msg("Error inserting node connection")
-		return
-	}
-	err = tx.Commit(ctx)
-
-	if err != nil {
-		log.Warn().Err(err).Msg("createNodeConnection: Error committing db transaction")
-		tx.Rollback(context.Background())
-		return
+		log.Warn().Err(err).Str("node_id", node_id).Msg("createNodeConnection")
 	}
 }
 
@@ -723,39 +776,29 @@ func closeNodeConnection(topic []string, payload *sparkplug.Payload) {
 
 	ctx, cancel := dbCtx()
 	defer cancel()
-	tx, err := pool.Begin(ctx)
 
-	if err != nil {
-		panic(err)
-	}
-
-	_, err = tx.Exec(ctx, `
+	// BeginFunc — see createNodeConnection. v3's early returns here
+	// leaked aborted-txn pool connections (the zombie class).
+	err := pool.BeginFunc(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
 INSERT INTO nodes (group_name, node_name, last_ndeath)
 VALUES ($1, $2, to_timestamp($3))
 ON CONFLICT (group_name, node_name)
 DO UPDATE SET last_ndeath = to_timestamp($3)
-`, group_id, node_id, *payload.Timestamp/1000)
-
-	if err != nil {
-		log.Warn().Err(err).Msg("closeNodeConnection: Error inserting node")
-		return
-	}
-	_, err = tx.Exec(ctx, `
+`, group_id, node_id, *payload.Timestamp/1000); err != nil {
+			return fmt.Errorf("insert node: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
 UPDATE node_connections
 SET ndeath = to_timestamp($4)
 WHERE group_name = $1 AND node_name = $2 AND bdSeq = $3
-`, group_id, node_id, bdSeq, *payload.Timestamp/1000)
-
+`, group_id, node_id, bdSeq, *payload.Timestamp/1000); err != nil {
+			return fmt.Errorf("update node connection: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		log.Warn().Err(err).Msg("Error updating node connection")
-		return
-	}
-	err = tx.Commit(ctx)
-
-	if err != nil {
-		log.Warn().Err(err).Msg("closeNodeConnection: Error committing db transaction")
-		tx.Rollback(context.Background())
-		return
+		log.Warn().Err(err).Str("node_id", node_id).Msg("closeNodeConnection")
 	}
 }
 
@@ -807,12 +850,12 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 	case "NDATA":
 		if state != nil &&
 			payload.Uuid != nil &&
-			state.recovery_id == *payload.Uuid {
+			state.getRecoveryID() == *payload.Uuid {
 			log.Info().
 				Str("node_id", node_id).
 				Msg("Marking recovery complete")
-			state.state = STATE_GOOD
-			state.recovery_id = ""
+			state.setState(STATE_GOOD)
+			state.setRecoveryID("")
 		}
 
 		if len(payload.Metrics) > 0 {
@@ -823,7 +866,7 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 		createNodeConnection(topic, payload)
 	case "NDEATH":
 		go invalidateAliases(node_id)
-		state.state = STATE_DESYNCED
+		state.setState(STATE_DESYNCED)
 		closeNodeConnection(topic, payload)
 	}
 }
@@ -838,9 +881,11 @@ var connectHandler mqtt.OnConnectHandler = func(client mqtt.Client) {
 
 var connectLostHandler mqtt.ConnectionLostHandler = func(client mqtt.Client, err error) {
 	log.Warn().Err(err).Msg("MQTT Connection lost: marking all nodes as recovering")
+	nodes_mu.Lock()
+	defer nodes_mu.Unlock()
 	for _, v := range nodes {
-		v.state = STATE_DESYNCED
-		v.epoch_hdata_received = false
+		v.setState(STATE_DESYNCED)
+		v.setHdataReceived(false)
 	}
 }
 
@@ -874,17 +919,22 @@ func makeRetryCmd(node_id string) string {
 	state := nodes[node_id]
 	nodes_mu.Unlock()
 
+	state.mu.Lock()
 	if state.recovery_id == "" {
 		state.recovery_id = uuid.New().String()
 	}
+	recoveryID := state.recovery_id
+	lgsn := state.lgsn
+	state.mu.Unlock()
+
 	lpos := "Log Position"
 	msg := sparkplug.Payload{
-		Uuid: &state.recovery_id,
+		Uuid: &recoveryID,
 		Metrics: []*sparkplug.Payload_Metric{
 			{
 				Name: &lpos,
 				Value: &sparkplug.Payload_Metric_LongValue{
-					LongValue: state.lgsn,
+					LongValue: lgsn,
 				},
 			},
 		},
@@ -915,11 +965,11 @@ func trackVersions(group_id string, node_id string) {
 	state := nodes[node_id]
 	nodes_mu.Unlock()
 
-	state.lgsn = loadVersion(group_id, node_id)
-	state.state = INITIAL_NODE_STATE
+	state.setLgsn(loadVersion(group_id, node_id))
+	state.setState(INITIAL_NODE_STATE)
 	log.Info().
 		Str("node_id", node_id).
-		Uint64("lgsn", state.lgsn).
+		Uint64("lgsn", state.getLgsn()).
 		Msg("Loaded LGSN from database")
 
 	recoveryAttempts := 0
@@ -927,9 +977,9 @@ func trackVersions(group_id string, node_id string) {
 	for {
 		log.Info().
 			Str("node_id", node_id).
-			Int("state", state.state).
+			Int("state", state.getState()).
 			Int("recovery_attempts", recoveryAttempts).
-			Bool("hdata", state.epoch_hdata_received).
+			Bool("hdata", state.hdataReceived()).
 			Msg("Checking recovery state")
 
 		for !testDatabase() {
@@ -937,42 +987,42 @@ func trackVersions(group_id string, node_id string) {
 			time.Sleep(2 * time.Second)
 		}
 
-		switch state.state {
+		switch state.getState() {
 		case STATE_DESYNCED:
 			if maxRecoveryAttempts > 0 && recoveryAttempts >= maxRecoveryAttempts {
 				log.Warn().
 					Str("node_id", node_id).
 					Int("attempts", recoveryAttempts).
 					Msg("Max recovery attempts reached; giving up on historical backfill")
-				state.state = STATE_GOOD
-				state.recovery_id = ""
+				state.setState(STATE_GOOD)
+				state.setRecoveryID("")
 				recoveryAttempts = 0
 				break
 			}
 			log.Info().
-				Uint64("seq", state.lgsn).
+				Uint64("seq", state.getLgsn()).
 				Str("node_id", node_id).
 				Msg("Sending retry request")
 			token := client.Publish(NAMESPACE+"/"+SPARKPLUG_GROUP_ID+"/NCMD"+"/"+node_id,
 				1, false, makeRetryCmd(node_id))
 			if token.Wait() && token.Error() == nil {
-				state.state = STATE_RECOVERING
+				state.setState(STATE_RECOVERING)
 				recoveryAttempts++
 			}
 		case STATE_RECOVERING:
-			if !state.epoch_hdata_received {
+			if !state.hdataReceived() {
 				recoveringNoHdata++
 				if recoveringGiveupChecks > 0 && recoveringNoHdata >= recoveringGiveupChecks {
 					log.Warn().
 						Str("node_id", node_id).
 						Int("checks", recoveringNoHdata).
 						Msg("No historical data after repeated recovery checks; marking node GOOD (accepting gap)")
-					state.state = STATE_GOOD
-					state.recovery_id = ""
+					state.setState(STATE_GOOD)
+					state.setRecoveryID("")
 					recoveryAttempts = 0
 					recoveringNoHdata = 0
 				} else {
-					state.state = STATE_DESYNCED
+					state.setState(STATE_DESYNCED)
 				}
 			} else {
 				recoveringNoHdata = 0
@@ -985,7 +1035,7 @@ func trackVersions(group_id string, node_id string) {
 			recoveryAttempts = 0
 			recoveringNoHdata = 0
 		}
-		state.epoch_hdata_received = false
+		state.setHdataReceived(false)
 		time.Sleep(TRACK_VERSION_EPOCH)
 	}
 }
