@@ -34,6 +34,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +47,23 @@ import (
 var DATA_DIR = getEnv("DATA_DIR", "data")
 
 var RECOVERY_STRIDE = getEnvInt("RECOVERY_STRIDE", 1000)
+
+// Spool bounds (v4). v3 had none: sick nodes spooled without limit
+// until the disk filled and the connector died FTL — the DGS ENOSPC
+// outage (51 GB / 9 days from one node).
+var (
+	// Per-node byte cap across all segment files; overflow is
+	// dead-lettered (.tooold), oldest first.
+	SPOOL_MAX_BYTES_PER_NODE = int64(getEnvInt("SPOOL_MAX_MB_PER_NODE", 256)) << 20
+	// Segments that could not resolve within this age are dead-lettered
+	// — a segment this stale will never resolve (the node's metadata
+	// has moved on). v3 retried unresolvable segments FOREVER, which is
+	// how one sick node churned the backlog without bound.
+	SPOOL_MAX_AGE = time.Duration(getEnvInt("SPOOL_MAX_AGE_HOURS", 72)) * time.Hour
+	// Dead letters are deleted after this age so the .tooold pile
+	// itself cannot fill the disk (13.8k files on DGS).
+	SPOOL_TOOOLD_KEEP = time.Duration(getEnvInt("SPOOL_TOOOLD_KEEP_HOURS", 168)) * time.Hour
+)
 
 type record struct {
 	Name [36]byte
@@ -174,18 +192,30 @@ func recoverFile(path string, info os.FileInfo, err error) error {
 	if strings.HasSuffix(path, ".tooold") {
 		return nil
 	}
+	// Never replay the live bucket. logAllMetrics appends to the
+	// current hour's segment; v3's guard for this was compiled out
+	// (if false && ...), so the worker renamed and replayed segments
+	// mid-append — and os.Remove on success silently discarded records
+	// appended between read and remove. A segment becomes a replay
+	// candidate only once its hour has ended.
+	bucketStart := time.Date(year, time.Month(month), day, hour, 0, 0, 0, time.Local)
+	currentBucket := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.Local)
+	if !bucketStart.Before(currentBucket) {
+		return nil
+	}
+	// Age-out: dead-letter segments too old to ever resolve instead of
+	// retrying them forever (see SPOOL_MAX_AGE).
+	if now.Sub(bucketStart) > SPOOL_MAX_AGE {
+		log.Warn().Str("path", path).Dur("age", now.Sub(bucketStart)).
+			Msg("Segment exceeded max spool age; marking tooold")
+		delete(recoveryBackoff, path)
+		os.Rename(path, path+".tooold")
+		return nil
+	}
 	// Transient-failure backoff: skip segments that aren't due for
 	// retry yet (DB timeouts, unresolved metadata) instead of
 	// hammering them on every 5-second walk.
 	if rs, ok := recoveryBackoff[path]; ok && now.Before(rs.nextRetry) {
-		return nil
-	}
-	if false && !strings.HasSuffix(path, ".recovery") && year == now.Year() &&
-		month == int(now.Month()) &&
-		day == now.Day() && hour == now.Hour() {
-		log.Debug().
-			Str("path", path).
-			Msg("Skipping recovery segment because it is current")
 		return nil
 	}
 	log.Info().
@@ -268,32 +298,33 @@ func insertRecoveryData(node_id string, device_id string, data []record) error {
 		Str("device_id", device_id).
 		Msg("Inserting values")
 
-	// Both lookups use INSERT...SELECT so a lookup miss inserts zero
-	// rows instead of aborting the whole batch on the not-null
-	// constraint. Misses are counted and reported as errUnresolved
-	// (transient) so the segment is retried later with backoff.
-	const insertByName = `
+	// Lookup-first replay (v4). v3 used INSERT...SELECT per record and
+	// counted every 0-rows result as unresolved — but 0 rows ALSO
+	// means ON CONFLICT duplicate, so a segment containing even one
+	// already-landed record was "unresolved" forever and churned the
+	// retry loop without bound. Here only a true metadata lookup miss
+	// counts as unresolved (transient — retried with backoff so data
+	// lands once the device re-births); duplicates are no-ops.
+	const lookupByName = `
+SELECT id FROM metadata
+WHERE group_name = $1 AND node_name = $2 AND device_name = $3 AND metric_name = $4`
+	const lookupByAlias = `
+SELECT id FROM metadata
+WHERE group_name = $1 AND node_name = $2 AND device_name = $3 AND metric_alias = $4`
+	const insertResolved = `
 INSERT INTO metrics (metric_id, time, value)
-SELECT id, to_timestamp($5), $6
-FROM metadata
-WHERE group_name = $1 AND node_name = $2 AND device_name = $3 AND metric_name = $4
-ON CONFLICT (metric_id, time) DO NOTHING`
-	const insertByAlias = `
-INSERT INTO metrics (metric_id, time, value)
-SELECT id, to_timestamp($5), $6
-FROM metadata
-WHERE group_name = $1 AND node_name = $2 AND device_name = $3 AND metric_alias = $4
+VALUES ($1, to_timestamp($2), $3)
 ON CONFLICT (metric_id, time) DO NOTHING`
 	// Replay in RECOVERY_STRIDE-sized chunks: segments can hold millions
 	// of records (240MB+ observed in production), and a single
-	// transaction would never fit inside dbCtx's 60s deadline.
+	// transaction would never fit inside dbCtx's deadline.
 	misses := 0
 	for start := 0; start < len(data); start += RECOVERY_STRIDE {
 		end := start + RECOVERY_STRIDE
 		if end > len(data) {
 			end = len(data)
 		}
-		chunkMisses, err := insertRecoveryChunk(node_id, device_id, data[start:end], insertByName, insertByAlias)
+		chunkMisses, err := insertRecoveryChunk(node_id, device_id, data[start:end], lookupByName, lookupByAlias, insertResolved)
 		if err != nil {
 			return err
 		}
@@ -311,52 +342,77 @@ ON CONFLICT (metric_id, time) DO NOTHING`
 	return nil
 }
 
-func insertRecoveryChunk(node_id, device_id string, data []record, insertByName, insertByAlias string) (int, error) {
+func insertRecoveryChunk(node_id, device_id string, data []record, lookupByName, lookupByAlias, insertResolved string) (int, error) {
 	misses := 0
 	err := withDBRetry("insertRecoveryChunk", func() error {
 		actx, acancel := dbCtx()
 		defer acancel()
-		// Reset per attempt: a retried chunk re-counts every record.
+		// Reset per attempt: a retried chunk re-resolves every record.
 		misses = 0
 		return pool.BeginFunc(actx, func(tx pgx.Tx) error {
-			b := &pgx.Batch{}
-			inserts := 0
-
-			for _, val := range data {
+			// Phase 1: resolve metric IDs in one pipelined round trip.
+			// ErrNoRows is a true transient miss (metadata appears when
+			// the device re-births). Malformed alias records can never
+			// resolve — log and drop rather than retry forever.
+			ids := make([]int, len(data))
+			valids := make([]int, 0, len(data))
+			lb := &pgx.Batch{}
+			for idx, val := range data {
 				name := recordName(val)
 				if aliasStr, ok := strings.CutPrefix(name, aliasRecordPrefix); ok {
 					alias, perr := strconv.ParseUint(aliasStr, 10, 64)
 					if perr != nil {
-						log.Warn().Str("record", name).Msg("Skipping malformed alias WAL record")
+						log.Warn().Str("record", name).Msg("Dropping malformed alias WAL record")
 						continue
 					}
-					b.Queue(insertByAlias, SPARKPLUG_GROUP_ID,
-						node_id, device_id,
-						alias, val.Ts/1000, val.Val)
+					lb.Queue(lookupByAlias, SPARKPLUG_GROUP_ID, node_id, device_id, alias)
 				} else {
-					b.Queue(insertByName, SPARKPLUG_GROUP_ID,
-						node_id, device_id,
-						name, val.Ts/1000, val.Val)
+					lb.Queue(lookupByName, SPARKPLUG_GROUP_ID, node_id, device_id, name)
 				}
-				inserts++
+				valids = append(valids, idx)
+			}
+			if len(valids) == 0 {
+				return nil
 			}
 
-			batchResults := tx.SendBatch(actx, b)
-			for i := 0; i < inserts; i++ {
-				tag, err := batchResults.Exec()
+			lbr := tx.SendBatch(actx, lb)
+			resolved := make([]int, 0, len(valids))
+			for _, idx := range valids {
+				var id int
+				err := lbr.QueryRow().Scan(&id)
+				if err == pgx.ErrNoRows {
+					misses++
+					continue
+				}
 				if err != nil {
-					batchResults.Close()
+					lbr.Close()
 					return err
 				}
-				// 0 rows: lookup missed (transient — retried) or the
-				// row already existed (conflict — replay dedups).
-				if tag.RowsAffected() == 0 {
-					misses++
-				}
+				// Note: metric_alias is not unique per device (stale rows
+				// can share an alias until invalidation nulls them); a
+				// multi-match resolves to an arbitrary row. Same ambiguity
+				// as v3's INSERT...SELECT, which inserted one row PER match.
+				ids[idx] = id
+				resolved = append(resolved, idx)
+			}
+			if err := lbr.Close(); err != nil {
+				return err
 			}
 
-			err := batchResults.Close()
-			if err != nil {
+			// Phase 2: insert resolved rows in one batch. ON CONFLICT
+			// duplicates are no-ops — NOT counted as misses.
+			ib := &pgx.Batch{}
+			for _, idx := range resolved {
+				ib.Queue(insertResolved, ids[idx], data[idx].Ts/1000, data[idx].Val)
+			}
+			ibr := tx.SendBatch(actx, ib)
+			for range resolved {
+				if _, err := ibr.Exec(); err != nil {
+					ibr.Close()
+					return err
+				}
+			}
+			if err := ibr.Close(); err != nil {
 				log.Warn().Err(err).Msg("Recovery commit error")
 				return err
 			}
@@ -369,6 +425,79 @@ func insertRecoveryChunk(node_id, device_id string, data []record, insertByName,
 func recoveryWorker() {
 	for {
 		filepath.Walk(DATA_DIR, recoverFile)
+		enforceSpoolCaps()
 		time.Sleep(5 * time.Second)
+	}
+}
+
+// enforceSpoolCaps bounds the on-disk spool; v3 had no bound at all.
+// Per node: segments over SPOOL_MAX_BYTES_PER_NODE are dead-lettered
+// (.tooold, oldest first); .tooold dead letters older than
+// SPOOL_TOOOLD_KEEP are deleted so the dead-letter pile cannot itself
+// fill the disk.
+func enforceSpoolCaps() {
+	type seg struct {
+		path    string
+		modTime time.Time
+		size    int64
+	}
+	byNode := map[string][]seg{}
+	var deadLetters []seg
+	root := filepath.Join(DATA_DIR, SPARKPLUG_GROUP_ID)
+	filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr != nil {
+			return nil
+		}
+		// DATA_DIR/<group>/<node>/<device>/<segment>
+		parts := strings.Split(rel, string(os.PathSeparator))
+		if len(parts) < 2 {
+			return nil
+		}
+		s := seg{path, info.ModTime(), info.Size()}
+		if strings.HasSuffix(path, ".tooold") {
+			deadLetters = append(deadLetters, s)
+		} else {
+			byNode[parts[0]] = append(byNode[parts[0]], s)
+		}
+		return nil
+	})
+
+	now := time.Now()
+	for _, s := range deadLetters {
+		if now.Sub(s.modTime) > SPOOL_TOOOLD_KEEP {
+			log.Warn().Str("path", s.path).Msg("Deleting aged dead-letter segment")
+			os.Remove(s.path)
+		}
+	}
+
+	for node_id, segs := range byNode {
+		var total int64
+		for _, s := range segs {
+			total += s.size
+		}
+		if total <= SPOOL_MAX_BYTES_PER_NODE {
+			continue
+		}
+		// Oldest first. Dead-lettering sheds replay debt while keeping
+		// the file on disk for forensics until SPOOL_TOOOLD_KEEP.
+		sort.Slice(segs, func(i, j int) bool { return segs[i].modTime.Before(segs[j].modTime) })
+		for _, s := range segs {
+			if total <= SPOOL_MAX_BYTES_PER_NODE {
+				break
+			}
+			log.Warn().
+				Str("node_id", node_id).
+				Str("path", s.path).
+				Int64("node_spool_bytes", total).
+				Msg("Node spool over cap; dead-lettering oldest segment")
+			delete(recoveryBackoff, s.path)
+			if rerr := os.Rename(s.path, s.path+".tooold"); rerr == nil {
+				total -= s.size
+			}
+		}
 	}
 }
