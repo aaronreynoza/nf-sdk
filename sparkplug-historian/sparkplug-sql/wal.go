@@ -37,6 +37,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v4"
@@ -63,7 +65,39 @@ var (
 	// Dead letters are deleted after this age so the .tooold pile
 	// itself cannot fill the disk (13.8k files on DGS).
 	SPOOL_TOOOLD_KEEP = time.Duration(getEnvInt("SPOOL_TOOOLD_KEEP_HOURS", 168)) * time.Hour
+	// Stop spooling when the filesystem holding DATA_DIR drops below
+	// this free percentage. v3 spooled straight into a full disk and
+	// then died FTL on ENOSPC (the DGS outage).
+	SPOOL_DISK_MIN_FREE_PCT = getEnvInt("SPOOL_DISK_MIN_FREE_PCT", 15)
 )
+
+// diskFreePct returns the free percentage of the filesystem holding dir.
+func diskFreePct(dir string) (float64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return -1, err
+	}
+	if st.Blocks == 0 {
+		return -1, errors.New("statfs: zero blocks")
+	}
+	return float64(st.Bavail) / float64(st.Blocks) * 100, nil
+}
+
+var spoolWarnMu sync.Mutex
+var lastSpoolWarn time.Time
+
+// warnSpoolThrottled rate-limits spool-drop warnings: during a storm
+// logAllMetrics is called per failed batch, which would itself flood
+// the journal.
+func warnSpoolThrottled(reason string) {
+	spoolWarnMu.Lock()
+	defer spoolWarnMu.Unlock()
+	if time.Since(lastSpoolWarn) > time.Minute {
+		lastSpoolWarn = time.Now()
+		log.Error().Str("reason", reason).
+			Msg("Spool write skipped — live ingest continues; investigate disk pressure")
+	}
+}
 
 type record struct {
 	Name [36]byte
@@ -109,6 +143,16 @@ func backoffFor(failures int) time.Duration {
 
 func logAllMetrics(node_id string, device_id string,
 	metrics []*sparkplug.Payload_Metric, only_historical bool) {
+	// Disk watermark guard: below the free-space floor, drop spool
+	// writes instead of helping fill the disk. The cap enforcer keeps
+	// shedding and the replay worker keeps draining, so the spool can
+	// resume once space frees up.
+	if freePct, err := diskFreePct(DATA_DIR); err == nil && freePct < float64(SPOOL_DISK_MIN_FREE_PCT) {
+		warnSpoolThrottled(fmt.Sprintf("disk free %.1f%% below %d%% minimum",
+			freePct, SPOOL_DISK_MIN_FREE_PCT))
+		return
+	}
+
 	now := time.Now()
 
 	time_bucket := fmt.Sprintf("%02d-%02d-%02dT%02d:00",
@@ -120,7 +164,13 @@ func logAllMetrics(node_id string, device_id string,
 		node_id+"/"+device_id+"/"+time_bucket),
 		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
-		log.Fatal().Err(err).Msg("Cannot write historical data")
+		// v3: log.Fatal here — one ENOSPC killed the process, systemd
+		// crash-looped 7x in <1s and gave up for 2.3 days (DGS). Now:
+		// lose the spool batch, keep ingesting live data. A historian
+		// that stops ingesting LIVE data because it cannot spool is the
+		// worst of both worlds.
+		warnSpoolThrottled(fmt.Sprintf("cannot open segment: %v", err))
+		return
 	}
 	defer func() {
 		f.Close()
@@ -166,7 +216,10 @@ func logAllMetrics(node_id string, device_id string,
 
 		err = binary.Write(f, binary.LittleEndian, data)
 		if err != nil {
-			log.Fatal().Err(err).Msg("Error writing data")
+			// v3: log.Fatal — see above. Drop the rest of this batch,
+			// stay alive.
+			warnSpoolThrottled(fmt.Sprintf("segment write failed: %v", err))
+			return
 		}
 	}
 }
@@ -426,6 +479,10 @@ func recoveryWorker() {
 	for {
 		filepath.Walk(DATA_DIR, recoverFile)
 		enforceSpoolCaps()
+		if freePct, err := diskFreePct(DATA_DIR); err == nil && freePct < float64(SPOOL_DISK_MIN_FREE_PCT) {
+			warnSpoolThrottled(fmt.Sprintf("disk free %.1f%% below %d%% minimum",
+				freePct, SPOOL_DISK_MIN_FREE_PCT))
+		}
 		time.Sleep(5 * time.Second)
 	}
 }
