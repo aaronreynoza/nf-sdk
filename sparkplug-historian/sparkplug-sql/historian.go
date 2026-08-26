@@ -209,6 +209,10 @@ type node_state struct {
 	lgsn                 uint64
 	recovery_id          string
 	epoch_hdata_received bool
+	// invMu single-flights alias invalidation per node: concurrent
+	// NDEATHs coalesce onto one in-flight pass instead of stacking up
+	// goroutines that deadlock each other in Postgres.
+	invMu sync.Mutex
 }
 
 var nodes map[string]*node_state
@@ -299,22 +303,75 @@ func invalidateAliases(node_id string) {
 	log.Info().
 		Str("node_id", node_id).
 		Msg("NDEATH: invalidating aliases")
+
+	nodes_mu.Lock()
+	state := nodes[node_id]
+	nodes_mu.Unlock()
+	if state == nil {
+		return
+	}
+
+	// Single-flight: if an invalidation for this node is already
+	// running, this pass is redundant — it would null the same row
+	// set. v3 launched one unboundedly-retrying goroutine per NDEATH;
+	// under a rebirth storm those goroutines ran the same multi-row
+	// UPDATE concurrently and self-deadlocked (SQLSTATE 40P01).
+	if !state.invMu.TryLock() {
+		log.Debug().Str("node_id", node_id).
+			Msg("Alias invalidation already in flight; coalescing")
+		return
+	}
+	defer state.invMu.Unlock()
+
+	// Serialize against DBIRTH alias/metadata updates for this node.
+	// updateAliases/updateMetadata hold state.mu; v3 invalidated
+	// WITHOUT it, so invalidation interleaved with 50-row upsert
+	// batches (one implicit server-side transaction each) and the two
+	// acquired row locks in different orders — the deadlock cycle.
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
 	sqlStatement := `
 UPDATE metadata
 SET metric_alias = NULL
 WHERE group_name = $1 AND node_name = $2
 `
-	for {
+	// Bounded retry with backoff. v3 retried forever at 1s — a
+	// persistent failure spun a goroutine (and lock churn) for the
+	// life of the process. On give-up the node stays DESYNCED and the
+	// next rebirth cycle retries the invalidation.
+	maxAttempts := getEnvInt("INVALIDATE_MAX_ATTEMPTS", 5)
+	backoff := time.Second
+	for attempt := 1; ; attempt++ {
 		ctx, cancel := dbCtx()
 		_, err := pool.Exec(ctx, sqlStatement,
 			SPARKPLUG_GROUP_ID, node_id)
 		cancel()
-		if err != nil {
-			log.Error().Err(err).Msg("Error invalidating aliases; cannot continue since future inserts may be incorrect")
-		} else {
-			break
+		if err == nil {
+			if attempt > 1 {
+				log.Info().Str("node_id", node_id).Int("attempts", attempt).
+					Msg("Alias invalidation succeeded after retry")
+			}
+			return
 		}
-		time.Sleep(1 * time.Second)
+		if attempt >= maxAttempts {
+			log.Error().Err(err).
+				Str("node_id", node_id).
+				Int("attempts", attempt).
+				Msg("Error invalidating aliases after bounded retries; giving up (next rebirth retries). " +
+					"Stale metric_alias rows can misroute future inserts — investigate this node")
+			return
+		}
+		log.Warn().Err(err).
+			Str("node_id", node_id).
+			Int("attempt", attempt).
+			Dur("backoff", backoff).
+			Msg("Error invalidating aliases; retrying")
+		time.Sleep(backoff)
+		backoff *= 2
+		if backoff > 30*time.Second {
+			backoff = 30 * time.Second
+		}
 	}
 }
 
