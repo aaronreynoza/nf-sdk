@@ -47,6 +47,7 @@ import (
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/google/uuid"
+	"github.com/jackc/pgconn"
 	"github.com/jackc/pgx/v4"
 	"github.com/jackc/pgx/v4/pgxpool"
 	sparkplug "github.com/normalframework/sparkplug-historian/sparkplug_b"
@@ -172,11 +173,58 @@ var (
 
 	debug = getEnvBool("DEBUG", false)
 
-	db_timeout = 60
+	db_timeout = getEnvInt("DB_TIMEOUT_SEC", 60)
 )
 
 func dbCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), time.Duration(db_timeout)*time.Second)
+}
+
+// retryableDBErr classifies transient Postgres failures worth retrying
+// before spooling. v3 spooled on the FIRST failure and flipped the node
+// to RECOVERING — under rebirth storms (deadlock bursts) and slow-DB
+// afternoons (context deadline cascades) that single-strike policy was
+// the spool-amplification and state-churn engine.
+func retryableDBErr(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "40P01", // deadlock_detected
+			"55P03", // lock_not_available
+			"40001", // serialization_failure
+			"53300": // too_many_connections
+			return true
+		}
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded)
+}
+
+// withDBRetry runs fn, retrying retryable failures with capped backoff.
+// Non-retryable errors (constraint violations, bad SQL) return on the
+// first strike. fn must create its own dbCtx per attempt.
+func withDBRetry(op string, fn func() error) error {
+	maxAttempts := getEnvInt("DB_WRITE_MAX_ATTEMPTS", 4)
+	backoff := 200 * time.Millisecond
+	var err error
+	for attempt := 1; ; attempt++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if attempt >= maxAttempts || !retryableDBErr(err) {
+			return err
+		}
+		log.Warn().Err(err).
+			Str("op", op).
+			Int("attempt", attempt).
+			Dur("backoff", backoff).
+			Msg("Transient DB error; retrying")
+		time.Sleep(backoff)
+		backoff *= 2
+		if backoff > 5*time.Second {
+			backoff = 5 * time.Second
+		}
+	}
 }
 
 var pool *pgxpool.Pool
@@ -299,8 +347,6 @@ func updateAliases(topic []string, msg *sparkplug.Payload) {
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	ctx, cancel := dbCtx()
-	defer cancel()
 
 	if msg.Metrics == nil {
 		return
@@ -331,10 +377,23 @@ DO
 		alias_mu.Unlock()
 
 		tic := time.Now()
-		batchResults := pool.SendBatch(ctx, b)
-
-		rows, qerr := batchResults.Query()
-		if qerr != nil && !errors.Is(qerr, pgx.ErrNoRows) && !errors.Is(qerr, NoResults) {
+		// Retry with a fresh ctx per attempt: a retried batch must not
+		// inherit a nearly-expired deadline from the failed attempt.
+		qerr := withDBRetry("UpdateAliases", func() error {
+			actx, acancel := dbCtx()
+			defer acancel()
+			batchResults := pool.SendBatch(actx, b)
+			defer batchResults.Close()
+			rows, err := batchResults.Query()
+			if rows != nil {
+				rows.Close()
+			}
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) && !errors.Is(err, NoResults) {
+				return err
+			}
+			return nil
+		})
+		if qerr != nil {
 			log.Error().Err(qerr).
 				Str("node_id", node_id).
 				Str("device_id", device_id).
@@ -346,8 +405,6 @@ DO
 				Str("device_id", device_id).
 				Msg("UpdateAliases batch")
 		}
-		rows.Close()
-		batchResults.Close()
 	}
 }
 
@@ -446,8 +503,6 @@ func updateMetadata(topic []string, msg *sparkplug.Payload) {
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	ctx, cancel := dbCtx()
-	defer cancel()
 	log.Info().
 		Str("node_id", node_id).
 		Str("device_id", device_id).
@@ -472,17 +527,26 @@ WHERE group_name = $1 AND node_name = $2 AND device_name = $3 AND metric_alias =
 			updates++
 			b.Queue(sqlStatement, group_id, node_id, device_id, metric.Alias, props_json)
 		}
-		batchResults := pool.SendBatch(ctx, b)
-
-		rows, qerr := batchResults.Query()
+		if updates == 0 {
+			continue
+		}
+		qerr := withDBRetry("UpdateMetadata", func() error {
+			actx, acancel := dbCtx()
+			defer acancel()
+			batchResults := pool.SendBatch(actx, b)
+			defer batchResults.Close()
+			rows, err := batchResults.Query()
+			if rows != nil {
+				rows.Close()
+			}
+			return err
+		})
 		if qerr != nil {
 			log.Error().Err(qerr).
 				Str("node_id", node_id).
 				Str("device_id", device_id).
 				Msg("UpdateMetadata")
 		}
-		rows.Close()
-		batchResults.Close()
 	}
 }
 
@@ -490,47 +554,44 @@ func upsertNodeMetadata(topic []string, msg *sparkplug.Payload) {
 	node_id := topic[3]
 	group_id := topic[1]
 
-	ctx, cancel := dbCtx()
-	defer cancel()
-	log.Info().
-		Str("node_id", node_id).
-		Int("metrics", len(msg.Metrics)).
-		Msg("NDATA: Upsert Node Data")
-
 	// BeginFunc rolls back on any error and returns the connection to
 	// the pool clean. v3 panicked on Begin failure (crashing the
 	// process from a message-handler goroutine) and attempted Commit
 	// after batch errors.
-	err := pool.BeginFunc(ctx, func(tx pgx.Tx) error {
-		b := &pgx.Batch{}
-		queued := 0
-		sqlStatement := `
+	err := withDBRetry("upsertNodeMetadata", func() error {
+		actx, acancel := dbCtx()
+		defer acancel()
+		return pool.BeginFunc(actx, func(tx pgx.Tx) error {
+			b := &pgx.Batch{}
+			queued := 0
+			sqlStatement := `
 INSERT INTO node_metadata (name, group_name, node_name, metadata)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (name, group_name, node_name)
 DO
  UPDATE SET metadata = EXCLUDED.metadata;`
-		for _, metric := range msg.Metrics {
-			if metric.Name == nil || *metric.Name == "" {
-				log.Warn().Msg("Skipping node metric with empty name")
-				continue
+			for _, metric := range msg.Metrics {
+				if metric.Name == nil || *metric.Name == "" {
+					log.Warn().Msg("Skipping node metric with empty name")
+					continue
+				}
+				props_json, err := marshalProperties(metric.Properties)
+				if err != nil {
+					log.Warn().Err(err).Msg("Error encoding node data properties json")
+					continue
+				}
+				b.Queue(sqlStatement, *metric.Name, group_id, node_id, props_json)
+				queued++
 			}
-			props_json, err := marshalProperties(metric.Properties)
-			if err != nil {
-				log.Warn().Err(err).Msg("Error encoding node data properties json")
-				continue
+			batchResults := tx.SendBatch(actx, b)
+			for i := 0; i < queued; i++ {
+				if _, err := batchResults.Exec(); err != nil {
+					batchResults.Close()
+					return err
+				}
 			}
-			b.Queue(sqlStatement, *metric.Name, group_id, node_id, props_json)
-			queued++
-		}
-		batchResults := tx.SendBatch(ctx, b)
-		for i := 0; i < queued; i++ {
-			if _, err := batchResults.Exec(); err != nil {
-				batchResults.Close()
-				return err
-			}
-		}
-		return batchResults.Close()
+			return batchResults.Close()
+		})
 	})
 	if err != nil {
 		log.Warn().Err(err).Str("node_id", node_id).Msg("Error upserting node metadata")
@@ -581,8 +642,6 @@ func insertData(topic []string, msg *sparkplug.Payload) {
 	// invalidation.
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	ctx, cancel := dbCtx()
-	defer cancel()
 	log.Debug().
 		Str("node_id", node_id).
 		Str("device_id", device_id).
@@ -606,77 +665,84 @@ ON CONFLICT (metric_id, time) DO NOTHING`
 	// map per-statement Exec results back to metrics.
 	queued := make([]*sparkplug.Payload_Metric, 0, len(msg.Metrics))
 
-	err := pool.BeginFunc(ctx, func(tx pgx.Tx) error {
-		b := &pgx.Batch{}
-		inserts := 0
+	err := withDBRetry("insertData", func() error {
+		actx, acancel := dbCtx()
+		defer acancel()
+		// Reset per attempt: a retried batch re-evaluates every metric.
+		unmappable = nil
+		queued = queued[:0]
+		return pool.BeginFunc(actx, func(tx pgx.Tx) error {
+			b := &pgx.Batch{}
+			inserts := 0
 
-		if state.state == STATE_GOOD {
-			b.Queue(`
+			if state.state == STATE_GOOD {
+				b.Queue(`
 INSERT INTO nodes (group_name, node_name, lgsn) VALUES ($1, $2, $3)
 ON CONFLICT (group_name, node_name)
 DO UPDATE SET lgsn = $3`, group_id, node_id, *msg.Seq)
-			inserts++
-		}
-
-		for _, metric := range msg.Metrics {
-			if metric.Timestamp == nil || metric.Alias == nil {
-				continue
-			}
-			log.Debug().
-				Str("group", SPARKPLUG_GROUP_ID).
-				Str("node_id", node_id).
-				Str("device_id", device_id).
-				Uint64("alias", *metric.Alias).
-				Uint64("timestamp", *metric.Timestamp).
-				Float64("scalar", makeScalar(metric)).
-				Bool("is_historical", metric.IsHistorical != nil && *metric.IsHistorical).
-				Msg("Insert")
-
-			if metric.IsHistorical != nil && *metric.IsHistorical {
-				state.epoch_hdata_received = true
-			} else {
-				b.Queue(insertStatement, SPARKPLUG_GROUP_ID,
-					node_id, device_id,
-					*metric.Alias,
-					*metric.Timestamp/1000,
-					makeScalar(metric),
-				)
 				inserts++
-				queued = append(queued, metric)
 			}
-		}
 
-		batchResults := tx.SendBatch(ctx, b)
-		for i := 0; i < inserts; i++ {
-			tag, err := batchResults.Exec()
+			for _, metric := range msg.Metrics {
+				if metric.Timestamp == nil || metric.Alias == nil {
+					continue
+				}
+				log.Debug().
+					Str("group", SPARKPLUG_GROUP_ID).
+					Str("node_id", node_id).
+					Str("device_id", device_id).
+					Uint64("alias", *metric.Alias).
+					Uint64("timestamp", *metric.Timestamp).
+					Float64("scalar", makeScalar(metric)).
+					Bool("is_historical", metric.IsHistorical != nil && *metric.IsHistorical).
+					Msg("Insert")
+
+				if metric.IsHistorical != nil && *metric.IsHistorical {
+					state.epoch_hdata_received = true
+				} else {
+					b.Queue(insertStatement, SPARKPLUG_GROUP_ID,
+						node_id, device_id,
+						*metric.Alias,
+						*metric.Timestamp/1000,
+						makeScalar(metric),
+					)
+					inserts++
+					queued = append(queued, metric)
+				}
+			}
+
+			batchResults := tx.SendBatch(actx, b)
+			for i := 0; i < inserts; i++ {
+				tag, err := batchResults.Exec()
+				if err != nil {
+					batchResults.Close()
+					return err
+				}
+				// First queued statement (when GOOD) is the lgsn upsert;
+				// skip it when mapping results back to metrics.
+				if state.state == STATE_GOOD && i == 0 {
+					continue
+				}
+				metricIdx := i
+				if state.state == STATE_GOOD {
+					metricIdx--
+				}
+				// RowsAffected()==0 means the alias lookup missed (no
+				// metadata row) or the row already existed (conflict).
+				// Spool it so a later replay can recover it once the
+				// device re-births; conflicts replay harmlessly.
+				if tag.RowsAffected() == 0 && metricIdx < len(queued) {
+					unmappable = append(unmappable, queued[metricIdx])
+				}
+			}
+
+			err := batchResults.Close()
 			if err != nil {
-				batchResults.Close()
+				log.Warn().Err(err).Msg("Commit error")
 				return err
 			}
-			// First queued statement (when GOOD) is the lgsn upsert;
-			// skip it when mapping results back to metrics.
-			if state.state == STATE_GOOD && i == 0 {
-				continue
-			}
-			metricIdx := i
-			if state.state == STATE_GOOD {
-				metricIdx--
-			}
-			// RowsAffected()==0 means the alias lookup missed (no
-			// metadata row) or the row already existed (conflict).
-			// Spool it so a later replay can recover it once the
-			// device re-births; conflicts replay harmlessly.
-			if tag.RowsAffected() == 0 && metricIdx < len(queued) {
-				unmappable = append(unmappable, queued[metricIdx])
-			}
-		}
-
-		err := batchResults.Close()
-		if err != nil {
-			log.Warn().Err(err).Msg("Commit error")
-			return err
-		}
-		return nil
+			return nil
+		})
 	})
 	if err != nil {
 		log.Warn().Err(err).Msg("Skipping insert due to transaction error: adding to recovery log")
@@ -726,31 +792,32 @@ func createNodeConnection(topic []string, payload *sparkplug.Payload) {
 		Int("bdSeq", bdSeq).
 		Msg("node connected")
 
-	ctx, cancel := dbCtx()
-	defer cancel()
-
 	// BeginFunc: any error — including a failed Begin — rolls back and
 	// returns the connection clean. v3 used Begin + early returns
 	// WITHOUT Rollback: each failure leaked a pooled conn whose
 	// session sat idle-in-transaction(aborted) holding row locks
 	// forever. Those zombies were the standing deadlock partners in
 	// every rebirth storm (41 observed in one incident).
-	err := pool.BeginFunc(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
+	err := withDBRetry("createNodeConnection", func() error {
+		actx, acancel := dbCtx()
+		defer acancel()
+		return pool.BeginFunc(actx, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(actx, `
 INSERT INTO nodes (group_name, node_name, last_nbirth)
 VALUES ($1, $2, to_timestamp($3))
 ON CONFLICT (group_name, node_name)
 DO UPDATE SET last_nbirth = to_timestamp($3)
 `, group_id, node_id, *payload.Timestamp/1000); err != nil {
-			return fmt.Errorf("insert node: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `
+				return fmt.Errorf("insert node: %w", err)
+			}
+			if _, err := tx.Exec(actx, `
 INSERT INTO node_connections (group_name, node_name, nbirth, bdSeq)
 VALUES ($1, $2, to_timestamp($3), $4)
 `, group_id, node_id, *payload.Timestamp/1000, bdSeq); err != nil {
-			return fmt.Errorf("insert node connection: %w", err)
-		}
-		return nil
+				return fmt.Errorf("insert node connection: %w", err)
+			}
+			return nil
+		})
 	})
 	if err != nil {
 		log.Warn().Err(err).Str("node_id", node_id).Msg("createNodeConnection")
@@ -774,28 +841,29 @@ func closeNodeConnection(topic []string, payload *sparkplug.Payload) {
 		Int("bdSeq", bdSeq).
 		Msg("node disconnected")
 
-	ctx, cancel := dbCtx()
-	defer cancel()
-
 	// BeginFunc — see createNodeConnection. v3's early returns here
 	// leaked aborted-txn pool connections (the zombie class).
-	err := pool.BeginFunc(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
+	err := withDBRetry("closeNodeConnection", func() error {
+		actx, acancel := dbCtx()
+		defer acancel()
+		return pool.BeginFunc(actx, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(actx, `
 INSERT INTO nodes (group_name, node_name, last_ndeath)
 VALUES ($1, $2, to_timestamp($3))
 ON CONFLICT (group_name, node_name)
 DO UPDATE SET last_ndeath = to_timestamp($3)
 `, group_id, node_id, *payload.Timestamp/1000); err != nil {
 			return fmt.Errorf("insert node: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `
+			}
+			if _, err := tx.Exec(actx, `
 UPDATE node_connections
 SET ndeath = to_timestamp($4)
 WHERE group_name = $1 AND node_name = $2 AND bdSeq = $3
 `, group_id, node_id, bdSeq, *payload.Timestamp/1000); err != nil {
-			return fmt.Errorf("update node connection: %w", err)
-		}
-		return nil
+				return fmt.Errorf("update node connection: %w", err)
+			}
+			return nil
+		})
 	})
 	if err != nil {
 		log.Warn().Err(err).Str("node_id", node_id).Msg("closeNodeConnection")

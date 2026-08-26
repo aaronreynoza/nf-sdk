@@ -312,53 +312,56 @@ ON CONFLICT (metric_id, time) DO NOTHING`
 }
 
 func insertRecoveryChunk(node_id, device_id string, data []record, insertByName, insertByAlias string) (int, error) {
-	ctx, cancel := dbCtx()
-	defer cancel()
-
 	misses := 0
-	err := pool.BeginFunc(ctx, func(tx pgx.Tx) error {
-		b := &pgx.Batch{}
-		inserts := 0
+	err := withDBRetry("insertRecoveryChunk", func() error {
+		actx, acancel := dbCtx()
+		defer acancel()
+		// Reset per attempt: a retried chunk re-counts every record.
+		misses = 0
+		return pool.BeginFunc(actx, func(tx pgx.Tx) error {
+			b := &pgx.Batch{}
+			inserts := 0
 
-		for _, val := range data {
-			name := recordName(val)
-			if aliasStr, ok := strings.CutPrefix(name, aliasRecordPrefix); ok {
-				alias, perr := strconv.ParseUint(aliasStr, 10, 64)
-				if perr != nil {
-					log.Warn().Str("record", name).Msg("Skipping malformed alias WAL record")
-					continue
+			for _, val := range data {
+				name := recordName(val)
+				if aliasStr, ok := strings.CutPrefix(name, aliasRecordPrefix); ok {
+					alias, perr := strconv.ParseUint(aliasStr, 10, 64)
+					if perr != nil {
+						log.Warn().Str("record", name).Msg("Skipping malformed alias WAL record")
+						continue
+					}
+					b.Queue(insertByAlias, SPARKPLUG_GROUP_ID,
+						node_id, device_id,
+						alias, val.Ts/1000, val.Val)
+				} else {
+					b.Queue(insertByName, SPARKPLUG_GROUP_ID,
+						node_id, device_id,
+						name, val.Ts/1000, val.Val)
 				}
-				b.Queue(insertByAlias, SPARKPLUG_GROUP_ID,
-					node_id, device_id,
-					alias, val.Ts/1000, val.Val)
-			} else {
-				b.Queue(insertByName, SPARKPLUG_GROUP_ID,
-					node_id, device_id,
-					name, val.Ts/1000, val.Val)
+				inserts++
 			}
-			inserts++
-		}
 
-		batchResults := tx.SendBatch(ctx, b)
-		for i := 0; i < inserts; i++ {
-			tag, err := batchResults.Exec()
+			batchResults := tx.SendBatch(actx, b)
+			for i := 0; i < inserts; i++ {
+				tag, err := batchResults.Exec()
+				if err != nil {
+					batchResults.Close()
+					return err
+				}
+				// 0 rows: lookup missed (transient — retried) or the
+				// row already existed (conflict — replay dedups).
+				if tag.RowsAffected() == 0 {
+					misses++
+				}
+			}
+
+			err := batchResults.Close()
 			if err != nil {
-				batchResults.Close()
+				log.Warn().Err(err).Msg("Recovery commit error")
 				return err
 			}
-			// 0 rows: lookup missed (transient — retried) or the
-			// row already existed (conflict — replay dedups).
-			if tag.RowsAffected() == 0 {
-				misses++
-			}
-		}
-
-		err := batchResults.Close()
-		if err != nil {
-			log.Warn().Err(err).Msg("Recovery commit error")
-			return err
-		}
-		return nil
+			return nil
+		})
 	})
 	return misses, err
 }
