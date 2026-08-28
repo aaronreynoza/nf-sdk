@@ -224,6 +224,19 @@ func logAllMetrics(node_id string, device_id string,
 	}
 }
 
+// segmentBucket parses a segment filename (with or without .recovery
+// suffix) into its hour bucket start. ok=false on malformed names —
+// callers must NOT dead-letter files they cannot parse (Q4: v4's first
+// cut aged malformed names to year-0 and silently .tooold'd them).
+func segmentBucket(name string) (time.Time, bool) {
+	name = strings.TrimSuffix(name, ".recovery")
+	var year, month, day, hour int
+	if n, _ := fmt.Sscanf(name, "%d-%02d-%02dT%02d:00", &year, &month, &day, &hour); n != 4 {
+		return time.Time{}, false
+	}
+	return time.Date(year, time.Month(month), day, hour, 0, 0, 0, time.Local), true
+}
+
 func recoverFile(path string, info os.FileInfo, err error) error {
 	if info == nil {
 		log.Warn().Str("path", path).Err(err).Msg("Error during walk")
@@ -239,10 +252,14 @@ func recoverFile(path string, info os.FileInfo, err error) error {
 	dir, chunk := filepath.Split(path)
 	dir, device_id := filepath.Split(filepath.Clean(dir))
 	_, node_id := filepath.Split(filepath.Clean(dir))
-	var year, month, day, hour int
-	fmt.Sscanf(chunk, "%d-%02d-%02dT%02d:00", &year, &month, &day, &hour)
 	now := time.Now()
 	if strings.HasSuffix(path, ".tooold") {
+		return nil
+	}
+	bucketStart, ok := segmentBucket(chunk)
+	if !ok {
+		// Unknown file in the spool tree — leave it alone (Q4).
+		log.Warn().Str("path", path).Msg("Unparseable segment name; skipping")
 		return nil
 	}
 	// Never replay the live bucket. logAllMetrics appends to the
@@ -251,7 +268,6 @@ func recoverFile(path string, info os.FileInfo, err error) error {
 	// mid-append — and os.Remove on success silently discarded records
 	// appended between read and remove. A segment becomes a replay
 	// candidate only once its hour has ended.
-	bucketStart := time.Date(year, time.Month(month), day, hour, 0, 0, 0, time.Local)
 	currentBucket := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.Local)
 	if !bucketStart.Before(currentBucket) {
 		return nil
@@ -542,9 +558,18 @@ func enforceSpoolCaps() {
 		// Oldest first. Dead-lettering sheds replay debt while keeping
 		// the file on disk for forensics until SPOOL_TOOOLD_KEEP.
 		sort.Slice(segs, func(i, j int) bool { return segs[i].modTime.Before(segs[j].modTime) })
+		currentBucket := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.Local)
 		for _, s := range segs {
 			if total <= SPOOL_MAX_BYTES_PER_NODE {
 				break
+			}
+			// Never dead-letter the live bucket (logAllMetrics is
+			// appending to it; a renamed live segment is never replayed
+			// and its in-flight appends are lost — review I1) or files
+			// whose names we can't parse (Q4).
+			bucket, ok := segmentBucket(filepath.Base(s.path))
+			if !ok || !bucket.Before(currentBucket) {
+				continue
 			}
 			log.Warn().
 				Str("node_id", node_id).

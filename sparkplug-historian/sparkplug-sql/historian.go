@@ -485,8 +485,11 @@ WHERE group_name = $1 AND node_name = $2
 }
 
 func marshalProperties(props *sparkplug.Payload_PropertySet) ([]byte, error) {
+	if props == nil {
+		return []byte("{}"), nil
+	}
 	value_map := make(map[string]*sparkplug.Payload_PropertyValue)
-	for i := 0; i < len(props.Keys); i++ {
+	for i := 0; i < len(props.Keys) && i < len(props.Values); i++ {
 		value_map[props.Keys[i]] = props.Values[i]
 	}
 	return json.Marshal(value_map)
@@ -768,6 +771,9 @@ DO UPDATE SET lgsn = $3`, group_id, node_id, *msg.Seq)
 func getBDSeq(payload *sparkplug.Payload) int {
 	bdSeq := 0
 	for _, metric := range payload.Metrics {
+		if metric == nil || metric.Name == nil {
+			continue
+		}
 		if *metric.Name == BD_SEQUENCE {
 			bdSeq = int(makeScalar(metric))
 		}
@@ -783,6 +789,10 @@ func createNodeConnection(topic []string, payload *sparkplug.Payload) {
 
 	if bdSeq == 0 {
 		log.Warn().Msg("createNodeConnection: BD_SEQUENCE not found in NBIRTH message")
+		return
+	}
+	if payload.Timestamp == nil {
+		log.Warn().Str("node_id", node_id).Msg("createNodeConnection: NBIRTH missing timestamp")
 		return
 	}
 
@@ -834,6 +844,10 @@ func closeNodeConnection(topic []string, payload *sparkplug.Payload) {
 		log.Warn().Msg("closeNodeConnection: BD_SEQUENCE not found in NBIRTH message")
 		return
 	}
+	if payload.Timestamp == nil {
+		log.Warn().Str("node_id", node_id).Msg("closeNodeConnection: NDEATH missing timestamp")
+		return
+	}
 
 	log.Info().
 		Str("node_id", node_id).
@@ -870,6 +884,17 @@ WHERE group_name = $1 AND node_name = $2 AND bdSeq = $3
 	}
 }
 
+// safeID reports whether a topic-derived id is safe for filesystem
+// paths and log fields. Topic segments can't contain '/', so the real
+// danger is ".." traversal (filepath.Clean after concatenation does
+// NOT protect against it) and control characters. INTL-33 S1.
+func safeID(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	return !strings.ContainsAny(s, "/\\\x00") && !strings.Contains(s, "..")
+}
+
 var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Message) {
 	var topic = strings.Split(msg.Topic(), "/")
 	log.Debug().Strs("topic", topic).Msg("Received message")
@@ -882,6 +907,23 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 
 	message_type := topic[2]
 	node_id := topic[3]
+
+	// Topic-derived ids flow into SQL params, log fields, and the WAL
+	// filesystem path. Drop anything path-unsafe before it reaches any
+	// of them. Also validates the device segment on DBIRTH/DDATA — v3
+	// indexed topic[4] unchecked inside insertData (panic on a
+	// 4-segment DDATA topic = process death).
+	if !safeID(node_id) {
+		log.Warn().Str("topic", msg.Topic()).Msg("Dropping message: unsafe node_id")
+		return
+	}
+	if mt := strings.ToUpper(message_type); mt == "DBIRTH" || mt == "DDATA" {
+		if len(topic) != 5 || !safeID(topic[4]) {
+			log.Warn().Str("topic", msg.Topic()).Msg("Dropping message: malformed or unsafe device segment")
+			return
+		}
+	}
+
 	payload, err := unmarshalSparkplug(msg.Payload(), PAYLOAD_FORMAT)
 	if err != nil {
 		log.Warn().
@@ -895,7 +937,12 @@ var messagePubHandler mqtt.MessageHandler = func(client mqtt.Client, msg mqtt.Me
 
 	if nodes[node_id] == nil {
 		log.Info().Str("node_id", node_id).Msg("Starting recovery watcher")
-		nodes[node_id] = &node_state{}
+		// INITIAL_NODE_STATE at creation: node_state{} zero value is
+		// STATE_GOOD (iota 0), and there is a window before
+		// trackVersions sets DESYNCED (after its loadVersion DB
+		// round-trip) where insertData would treat the fresh node as
+		// GOOD and poison nodes.lgsn from a mid-stream seq. INTL-33 Q15.
+		nodes[node_id] = &node_state{state: INITIAL_NODE_STATE}
 		go trackVersions(topic[1], node_id)
 	}
 	state := nodes[node_id]
