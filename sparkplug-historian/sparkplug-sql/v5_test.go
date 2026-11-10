@@ -116,10 +116,10 @@ func namedMetric(name string, alias uint64, props map[string]string) *sparkplug.
 	return m
 }
 
-// A DBIRTH defines the device's complete alias set: aliases of metrics
-// absent from the new birth are nulled, so no stale row can share an
-// alias with a live one (which would double-insert DDATA). Other devices
-// on the same node are untouched.
+// A DBIRTH that reassigns an alias nulls the stale row holding it under
+// another metric name, so no stale row can share an alias with a live
+// one (which would double-insert DDATA). Other devices on the same node
+// are untouched.
 func TestDBirthResetsStaleAliases(t *testing.T) {
 	const nodeID, dev, other = "v5-alias-node", "dev-a", "dev-b"
 	nodes_mu.Lock()
@@ -229,5 +229,34 @@ func TestNDeathInvalidationDefaultOff(t *testing.T) {
 	invalidateAliases(nodeID)
 	if a := aliasRows(t, nodeID, dev)["m"]; a == nil {
 		t.Error(fmt.Sprintf("alias nulled on NDEATH with NDEATH_INVALIDATE off"))
+	}
+}
+
+// NF splits a large device's birth into several DBIRTH messages (500
+// metrics each). A later chunk must not wipe the aliases the earlier
+// chunks set — 7e9725b did, and 40 DGS devices went unmappable.
+func TestChunkedDBirthKeepsEarlierChunks(t *testing.T) {
+	const nodeID, dev = "v5-chunk-node", "dev-100"
+	nodes_mu.Lock()
+	nodes[nodeID] = &node_state{state: STATE_GOOD}
+	nodes_mu.Unlock()
+	topic := []string{"spBv1.0", SPARKPLUG_GROUP_ID, "DBIRTH", nodeID, dev}
+
+	birth := func() {
+		updateAliases(topic, stormPayload(1, 0, []*sparkplug.Payload_Metric{
+			namedMetric("p1", 1, nil), namedMetric("p2", 2, nil), namedMetric("p3", 3, nil),
+		}))
+		updateAliases(topic, stormPayload(1, 0, []*sparkplug.Payload_Metric{
+			namedMetric("p4", 4, nil),
+		}))
+	}
+	birth()
+	birth() // rebirth, same chunking
+
+	got := aliasRows(t, nodeID, dev)
+	for name, want := range map[string]int64{"p1": 1, "p2": 2, "p3": 3, "p4": 4} {
+		if got[name] == nil || *got[name] != want {
+			t.Errorf("%s alias = %v, want %d (later chunk wiped earlier chunk)", name, got[name], want)
+		}
 	}
 }

@@ -367,21 +367,28 @@ func updateAliases(topic []string, msg *sparkplug.Payload) {
 		Int("metrics", len(msg.Metrics)).
 		Msg("DBIRTH: Updating aliases")
 
-	// A DBIRTH carries the device's complete alias set (Sparkplug B
-	// spec), so it is the right scope for alias invalidation: null any
-	// alias on this device whose metric is NOT in the new birth. Rows
-	// that are already NULL are not touched, so in the steady state
-	// this is an index lookup that writes nothing. Combined with the
-	// upsert below, after a DBIRTH the device's non-NULL aliases are
-	// exactly the birth's set — no stale row can share an alias with a
-	// live one. (v5 — replaces the node-wide NDEATH invalidation, which
-	// rewrote every metadata row of the node and could not finish
-	// within DB_TIMEOUT_SEC for large nodes.) Holding workMu means no
-	// DDATA for this node runs between the reset and the upserts.
+	// Alias collisions are resolved per DBIRTH message, scoped to the
+	// aliases this message (re)assigns: any row on this device holding
+	// one of these aliases under a DIFFERENT metric name is nulled, so
+	// no stale row can share an alias with a live one (which would
+	// double-insert DDATA). Rows holding other aliases are untouched.
+	//
+	// It must NOT null "every alias not in this message": NF splits a
+	// large device's birth across several DBIRTH messages (chunks of
+	// 500 metrics), so each message is only part of the device's set.
+	// v5 @7e9725b did that and every later chunk wiped the earlier
+	// chunks' aliases (DGS 2026-11-10: 40 devices on 15 nodes).
+	//
+	// Replaces the node-wide NDEATH invalidation, which rewrote every
+	// metadata row of the node and could not finish within
+	// DB_TIMEOUT_SEC for large nodes. Holding workMu means no DDATA for
+	// this node runs between the reset and the upserts.
 	names := make([]string, 0, len(msg.Metrics))
+	birthAliases := make([]int64, 0, len(msg.Metrics))
 	for _, metric := range msg.Metrics {
 		if metric != nil && metric.Alias != nil && metric.Name != nil {
 			names = append(names, *metric.Name)
+			birthAliases = append(birthAliases, int64(*metric.Alias))
 		}
 	}
 	if len(names) > 0 {
@@ -391,9 +398,9 @@ func updateAliases(topic []string, msg *sparkplug.Payload) {
 			_, err := pool.Exec(ctx, `
 UPDATE metadata SET metric_alias = NULL
 WHERE group_name = $1 AND node_name = $2 AND device_name = $3
-  AND metric_alias IS NOT NULL
-  AND NOT (metric_name = ANY($4::text[]))`,
-				SPARKPLUG_GROUP_ID, node_id, device_id, names)
+  AND metric_alias = ANY($4::bigint[])
+  AND NOT (metric_name = ANY($5::text[]))`,
+				SPARKPLUG_GROUP_ID, node_id, device_id, birthAliases, names)
 			return err
 		})
 		if rerr != nil {
