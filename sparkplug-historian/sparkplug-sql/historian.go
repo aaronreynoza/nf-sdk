@@ -252,7 +252,16 @@ const (
 var NoResults = errors.New("no result")
 
 type node_state struct {
-	mu                   sync.RWMutex
+	// mu guards ONLY the scalar fields below and is never held across
+	// DB or network I/O. The MQTT dispatch goroutine (shared by every
+	// node) takes it on NDATA/NDEATH, so holding it for a DB round-trip
+	// stalls ingest for the whole fleet — v4 did exactly that during
+	// the 2026-11-10 normal_server rebirth storm.
+	mu sync.RWMutex
+	// workMu serializes this node's DB work: DBIRTH alias/metadata
+	// upserts, DDATA inserts and alias invalidation. It may be held for
+	// a long time; nothing on the MQTT dispatch path may take it.
+	workMu               sync.Mutex
 	state                int
 	lgsn                 uint64
 	recovery_id          string
@@ -345,8 +354,8 @@ func updateAliases(topic []string, msg *sparkplug.Payload) {
 	state := nodes[node_id]
 	nodes_mu.Unlock()
 
-	state.mu.Lock()
-	defer state.mu.Unlock()
+	state.workMu.Lock()
+	defer state.workMu.Unlock()
 
 	if msg.Metrics == nil {
 		return
@@ -358,14 +367,55 @@ func updateAliases(topic []string, msg *sparkplug.Payload) {
 		Int("metrics", len(msg.Metrics)).
 		Msg("DBIRTH: Updating aliases")
 
+	// A DBIRTH carries the device's complete alias set (Sparkplug B
+	// spec), so it is the right scope for alias invalidation: null any
+	// alias on this device whose metric is NOT in the new birth. Rows
+	// that are already NULL are not touched, so in the steady state
+	// this is an index lookup that writes nothing. Combined with the
+	// upsert below, after a DBIRTH the device's non-NULL aliases are
+	// exactly the birth's set — no stale row can share an alias with a
+	// live one. (v5 — replaces the node-wide NDEATH invalidation, which
+	// rewrote every metadata row of the node and could not finish
+	// within DB_TIMEOUT_SEC for large nodes.) Holding workMu means no
+	// DDATA for this node runs between the reset and the upserts.
+	names := make([]string, 0, len(msg.Metrics))
+	for _, metric := range msg.Metrics {
+		if metric != nil && metric.Alias != nil && metric.Name != nil {
+			names = append(names, *metric.Name)
+		}
+	}
+	if len(names) > 0 {
+		rerr := withDBRetry("ResetStaleAliases", func() error {
+			ctx, cancel := dbCtx()
+			defer cancel()
+			_, err := pool.Exec(ctx, `
+UPDATE metadata SET metric_alias = NULL
+WHERE group_name = $1 AND node_name = $2 AND device_name = $3
+  AND metric_alias IS NOT NULL
+  AND NOT (metric_name = ANY($4::text[]))`,
+				SPARKPLUG_GROUP_ID, node_id, device_id, names)
+			return err
+		})
+		if rerr != nil {
+			log.Error().Err(rerr).
+				Str("node_id", node_id).
+				Str("device_id", device_id).
+				Msg("ResetStaleAliases")
+		}
+	}
+
 	for i := 0; i < len(msg.Metrics); i += SQL_BATCH_MAX {
 		b := &pgx.Batch{}
+		// The WHERE on DO UPDATE skips the write when the alias is
+		// unchanged — the common case on every rebirth. v4 rewrote the
+		// row unconditionally (part of normalgw.metadata's bloat).
 		sqlStatement := `
 INSERT INTO metadata (group_name, node_name, device_name, metric_name, metric_alias)
 VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (group_name, node_name, device_name, metric_name)
 DO
- UPDATE SET metric_alias = EXCLUDED.metric_alias;`
+ UPDATE SET metric_alias = EXCLUDED.metric_alias
+ WHERE metadata.metric_alias IS DISTINCT FROM EXCLUDED.metric_alias;`
 		alias_mu.Lock()
 		for _, metric := range msg.Metrics[i:min(i+SQL_BATCH_MAX, len(msg.Metrics))] {
 			if metric == nil || metric.Alias == nil || metric.Name == nil {
@@ -408,7 +458,20 @@ DO
 	}
 }
 
+// ndeathInvalidate gates the legacy node-wide alias invalidation on
+// NDEATH. Off by default since v5: updateAliases now invalidates per
+// device on every DBIRTH, which is both sufficient (DDATA for a device
+// only follows its DBIRTH) and cheap. Set NDEATH_INVALIDATE=1 to
+// restore the v4 behavior.
+var ndeathInvalidate = getEnvBool("NDEATH_INVALIDATE", false)
+
 func invalidateAliases(node_id string) {
+	if !ndeathInvalidate {
+		log.Info().
+			Str("node_id", node_id).
+			Msg("NDEATH: alias invalidation deferred to per-device DBIRTH reset")
+		return
+	}
 	log.Info().
 		Str("node_id", node_id).
 		Msg("NDEATH: invalidating aliases")
@@ -433,17 +496,20 @@ func invalidateAliases(node_id string) {
 	defer state.invMu.Unlock()
 
 	// Serialize against DBIRTH alias/metadata updates for this node.
-	// updateAliases/updateMetadata hold state.mu; v3 invalidated
+	// updateAliases/updateMetadata hold state.workMu; v3 invalidated
 	// WITHOUT it, so invalidation interleaved with 50-row upsert
 	// batches (one implicit server-side transaction each) and the two
 	// acquired row locks in different orders — the deadlock cycle.
-	state.mu.Lock()
-	defer state.mu.Unlock()
+	// workMu, not mu: this can run for minutes, and mu is taken by the
+	// shared MQTT dispatch goroutine.
+	state.workMu.Lock()
+	defer state.workMu.Unlock()
 
 	sqlStatement := `
 UPDATE metadata
 SET metric_alias = NULL
 WHERE group_name = $1 AND node_name = $2
+  AND metric_alias IS NOT NULL
 `
 	// Bounded retry with backoff. v3 retried forever at 1s — a
 	// persistent failure spun a goroutine (and lock churn) for the
@@ -504,8 +570,8 @@ func updateMetadata(topic []string, msg *sparkplug.Payload) {
 	state := nodes[node_id]
 	nodes_mu.Unlock()
 
-	state.mu.Lock()
-	defer state.mu.Unlock()
+	state.workMu.Lock()
+	defer state.workMu.Unlock()
 	log.Info().
 		Str("node_id", node_id).
 		Str("device_id", device_id).
@@ -514,10 +580,20 @@ func updateMetadata(topic []string, msg *sparkplug.Payload) {
 	for i := 0; i < len(msg.Metrics); i += SQL_BATCH_MAX {
 		b := &pgx.Batch{}
 		updates := 0
+		// Skip the write when properties are unchanged — true for almost
+		// every metric on every rebirth. v4 rewrote each row each time:
+		// 9.3 billion updates and a 175 GB metadata table on DGS
+		// (2026-11-10), which made every metadata statement slow.
+		// properties is json (not jsonb, so no = operator); compare as
+		// text. marshalProperties is deterministic (encoding/json sorts
+		// map keys) and json stores input text verbatim, so equal
+		// properties compare equal. $5 is passed as text so both uses
+		// deduce the same parameter type.
 		sqlStatement := `
 UPDATE metadata
-SET properties = $5
-WHERE group_name = $1 AND node_name = $2 AND device_name = $3 AND metric_alias = $4`
+SET properties = $5::text::json
+WHERE group_name = $1 AND node_name = $2 AND device_name = $3 AND metric_alias = $4
+  AND properties::text IS DISTINCT FROM $5::text`
 		for _, metric := range msg.Metrics[i:min(i+SQL_BATCH_MAX, len(msg.Metrics))] {
 			if metric == nil || metric.Properties == nil {
 				continue
@@ -528,7 +604,7 @@ WHERE group_name = $1 AND node_name = $2 AND device_name = $3 AND metric_alias =
 				continue
 			}
 			updates++
-			b.Queue(sqlStatement, group_id, node_id, device_id, metric.Alias, props_json)
+			b.Queue(sqlStatement, group_id, node_id, device_id, metric.Alias, string(props_json))
 		}
 		if updates == 0 {
 			continue
@@ -637,14 +713,13 @@ func insertData(topic []string, msg *sparkplug.Payload) {
 	state := nodes[node_id]
 	nodes_mu.Unlock()
 
-	// Write lock, not RLock: this function mutates lgsn,
-	// epoch_hdata_received, and (on failure) state. v3 held only a
-	// read lock while writing — a data race under storm fan-in.
-	// Per-node DDATA is sequential in Sparkplug, so serialization
-	// here costs nothing and also serializes inserts against alias
-	// invalidation.
-	state.mu.Lock()
-	defer state.mu.Unlock()
+	// workMu serializes inserts against this node's DBIRTH alias
+	// updates and alias invalidation (per-node DDATA is sequential in
+	// Sparkplug, so this costs nothing in the steady state). Scalar
+	// fields go through the mu-guarded accessors so the shared MQTT
+	// dispatch goroutine never waits behind this node's DB work.
+	state.workMu.Lock()
+	defer state.workMu.Unlock()
 	log.Debug().
 		Str("node_id", node_id).
 		Str("device_id", device_id).
@@ -668,17 +743,23 @@ ON CONFLICT (metric_id, time) DO NOTHING`
 	// map per-statement Exec results back to metrics.
 	queued := make([]*sparkplug.Payload_Metric, 0, len(msg.Metrics))
 
+	// good is snapshotted per attempt: the batch layout (lgsn upsert
+	// first) and the result mapping below must agree, even if the
+	// recovery watcher flips the state mid-insert now that we no longer
+	// hold the field lock for the whole transaction.
+	good := false
 	err := withDBRetry("insertData", func() error {
 		actx, acancel := dbCtx()
 		defer acancel()
 		// Reset per attempt: a retried batch re-evaluates every metric.
 		unmappable = nil
 		queued = queued[:0]
+		good = state.getState() == STATE_GOOD
 		return pool.BeginFunc(actx, func(tx pgx.Tx) error {
 			b := &pgx.Batch{}
 			inserts := 0
 
-			if state.state == STATE_GOOD {
+			if good {
 				b.Queue(`
 INSERT INTO nodes (group_name, node_name, lgsn) VALUES ($1, $2, $3)
 ON CONFLICT (group_name, node_name)
@@ -701,7 +782,7 @@ DO UPDATE SET lgsn = $3`, group_id, node_id, *msg.Seq)
 					Msg("Insert")
 
 				if metric.IsHistorical != nil && *metric.IsHistorical {
-					state.epoch_hdata_received = true
+					state.setHdataReceived(true)
 				} else {
 					b.Queue(insertStatement, SPARKPLUG_GROUP_ID,
 						node_id, device_id,
@@ -723,11 +804,11 @@ DO UPDATE SET lgsn = $3`, group_id, node_id, *msg.Seq)
 				}
 				// First queued statement (when GOOD) is the lgsn upsert;
 				// skip it when mapping results back to metrics.
-				if state.state == STATE_GOOD && i == 0 {
+				if good && i == 0 {
 					continue
 				}
 				metricIdx := i
-				if state.state == STATE_GOOD {
+				if good {
 					metricIdx--
 				}
 				// RowsAffected()==0 means the alias lookup missed (no
@@ -749,11 +830,11 @@ DO UPDATE SET lgsn = $3`, group_id, node_id, *msg.Seq)
 	})
 	if err != nil {
 		log.Warn().Err(err).Msg("Skipping insert due to transaction error: adding to recovery log")
-		state.state = STATE_RECOVERING
+		state.setState(STATE_RECOVERING)
 		logAllMetrics(node_id, device_id, msg.Metrics, false)
 	} else {
-		if state.state == STATE_GOOD && msg.Seq != nil {
-			state.lgsn = *msg.Seq
+		if good && msg.Seq != nil {
+			state.setLgsn(*msg.Seq)
 		}
 		if len(unmappable) > 0 {
 			log.Info().

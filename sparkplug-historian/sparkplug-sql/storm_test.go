@@ -355,6 +355,12 @@ func TestAliasInvalidationDeadlockDirected(t *testing.T) {
 	)
 	ctx := context.Background()
 
+	// v5 gates NDEATH invalidation behind NDEATH_INVALIDATE (default
+	// off); keep the opt-in path covered for the deadlock class.
+	prev := ndeathInvalidate
+	ndeathInvalidate = true
+	defer func() { ndeathInvalidate = prev }()
+
 	nodes_mu.Lock()
 	nodes[nodeID] = &node_state{state: STATE_GOOD}
 	nodes_mu.Unlock()

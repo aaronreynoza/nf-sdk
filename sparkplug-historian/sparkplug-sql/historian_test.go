@@ -437,6 +437,11 @@ func TestHistorian(t *testing.T) {
 	// NDEATH — aliases are invalidated in the database
 	// ------------------------------------------------------------------
 	t.Run("NDEATH invalidates aliases", func(t *testing.T) {
+		// v5: opt-in (NDEATH_INVALIDATE); default-off is covered by
+		// TestNDeathInvalidationDefaultOff.
+		prev := ndeathInvalidate
+		ndeathInvalidate = true
+		defer func() { ndeathInvalidate = prev }()
 		invalidateAliases(nodeID)
 
 		ctx := context.Background()
